@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}Settings — MKVConsole{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <h4 class="mb-0">Settings</h4>
+</div>
+
+<div class="card border-secondary mb-4" style="max-width:640px;">
+  <div class="card-header fw-semibold">Paths</div>
+  <div class="card-body">
+
+    <div class="mb-3">
+      <label class="form-label fw-semibold" for="s-local-base">Local Encoder Directory</label>
+      <input type="text" id="s-local-base" class="form-control font-monospace"
+             value="{{ settings.LOCAL_BASE }}"
+             placeholder="/data/MakeMKV">
+      <div class="form-text">Rip output and temp files land here. Sub-dirs <code>sr0/</code>, <code>sr1/</code>, <code>rip_logs/</code> are created automatically.</div>
+    </div>
+
+    <div class="mb-3">
+      <label class="form-label fw-semibold" for="s-uploader">Dropbox Uploader Script</label>
+      <input type="text" id="s-uploader" class="form-control font-monospace"
+             value="{{ settings.UPLOADER_PATH }}"
+             placeholder="/usr/local/bin/dropbox_uploader.sh">
+      <div class="form-text">Full path to the <code>dropbox_uploader.sh</code> script.</div>
+    </div>
+
+    <hr>
+
+    <div class="mb-3">
+      <label class="form-label fw-semibold" for="s-remote-movies">Remote Movies Destination</label>
+      <input type="text" id="s-remote-movies" class="form-control font-monospace"
+             value="{{ settings.REMOTE_MOVIES }}"
+             placeholder="/nas/media/new/movies">
+      <div class="form-text">Dropbox path where finished movie folders are uploaded.</div>
+    </div>
+
+    <div class="mb-3">
+      <label class="form-label fw-semibold" for="s-remote-logs">Remote Logs Destination</label>
+      <input type="text" id="s-remote-logs" class="form-control font-monospace"
+             value="{{ settings.REMOTE_LOGS }}"
+             placeholder="/nas/media/new/logs">
+      <div class="form-text">Dropbox path where rip logs are uploaded (used as transcoder trigger).</div>
+    </div>
+
+    <div class="d-flex align-items-center gap-3 mt-4">
+      <button class="btn btn-primary" onclick="saveSettings()">Save Settings</button>
+      <span id="settings-status" class="small text-muted"></span>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function saveSettings() {
+  const btn = document.querySelector('[onclick="saveSettings()"]');
+  const status = document.getElementById("settings-status");
+  btn.disabled = true;
+  status.textContent = "Saving\u2026";
+  status.className = "small text-muted";
+
+  const payload = {
+    LOCAL_BASE:    document.getElementById("s-local-base").value.trim(),
+    UPLOADER_PATH: document.getElementById("s-uploader").value.trim(),
+    REMOTE_MOVIES: document.getElementById("s-remote-movies").value.trim(),
+    REMOTE_LOGS:   document.getElementById("s-remote-logs").value.trim(),
+  };
+
+  try {
+    const resp = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (resp.ok) {
+      status.textContent = "\u2713 Saved";
+      status.className = "small text-success";
+    } else {
+      const err = await resp.json().catch(() => ({}));
+      status.textContent = "Error: " + (err.detail || resp.statusText);
+      status.className = "small text-danger";
+    }
+  } catch (e) {
+    status.textContent = "Network error";
+    status.className = "small text-danger";
+  } finally {
+    btn.disabled = false;
+    setTimeout(() => { if (status.textContent.startsWith("\u2713")) status.textContent = ""; }, 3000);
+  }
+}
+</script>
+{% endblock %}

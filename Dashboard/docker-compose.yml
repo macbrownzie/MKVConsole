@@ -1,0 +1,18 @@
+services:
+  mkvconsole:
+    build: .
+    privileged: true
+    ports:
+      - "8080:8080"
+    volumes:
+      - /data/MakeMKV:/data/MakeMKV
+      - /home/abrown/.MakeMKV:/root/.MakeMKV:ro
+      - /home/abrown/dropbox_uploader.sh:/usr/local/bin/dropbox_uploader.sh:ro
+      - /home/abrown/.dropbox_uploader:/root/.dropbox_uploader:ro
+      - /home/abrown/.config/media_pipeline.conf:/root/.config/media_pipeline.conf
+    devices:
+      - /dev/sr0:/dev/sr0
+      - /dev/sr1:/dev/sr1
+      - /dev/sg2:/dev/sg2
+      - /dev/sg4:/dev/sg4
+    restart: unless-stopped

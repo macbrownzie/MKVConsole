@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}MKVConsole — Jobs{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <h4 class="mb-0">Dashboard</h4>
+</div>
+
+{% if jobs %}
+<h6 class="text-muted text-uppercase mb-2" style="font-size:.75rem;">Active Jobs</h6>
+<div class="row g-3 mb-4">
+  {% for job in jobs %}
+  <div class="col-12 col-md-6 col-xl-4">
+    <a href="/jobs/{{ job.id }}" class="text-decoration-none">
+      <div class="card h-100 border-secondary">
+        <div class="card-body">
+          <div class="d-flex justify-content-between align-items-start mb-2">
+            <h6 class="card-title mb-0 text-truncate" style="max-width:180px;">
+              {{ job.movie_folder if job.movie_folder else ('disc:' ~ job.disc ~ ' (encoding)') }}
+            </h6>
+            <span class="badge phase-badge-{{ job.phase }}">
+              {{ job.phase | replace('ripping', 'encoding') | replace('_', ' ') | title }}
+            </span>
+          </div>
+          {% if job.phase == 'awaiting_name' %}
+          <p class="text-warning small mb-1">&#9888; Name confirmation needed</p>
+          {% else %}
+          <div class="progress mb-1" style="height:8px;">
+            <div class="progress-bar phase-bar-{{ job.phase }}"
+                 style="width:{{ job.overall_pct }}%"></div>
+          </div>
+          <small class="text-muted">{{ job.overall_pct }}%</small>
+          {% endif %}
+          {% if job.error %}
+          <div class="text-danger small mt-1 text-truncate">{{ job.error }}</div>
+          {% endif %}
+        </div>
+      </div>
+    </a>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if local_folders %}
+<h6 class="text-muted text-uppercase mb-2" style="font-size:.75rem;">
+  Ready to Upload
+  <span class="badge bg-secondary ms-1">{{ local_folders | length }}</span>
+</h6>
+<div class="row g-3">
+  {% for f in local_folders %}
+  <div class="col-12 col-md-6 col-xl-4">
+    <a href="/folders/{{ f.folder | urlencode }}" class="text-decoration-none">
+      <div class="card h-100 border-secondary">
+        <div class="card-body">
+          <div class="d-flex justify-content-between align-items-start mb-2">
+            <h6 class="card-title mb-0 text-truncate" style="max-width:180px;">{{ f.folder }}</h6>
+            <span class="badge phase-badge-ready">Ready</span>
+          </div>
+          <small class="text-muted">{{ f.file_count }} file{{ 's' if f.file_count != 1 }} &mdash; {{ f.total_size_human }}</small>
+        </div>
+      </div>
+    </a>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if not jobs and not local_folders %}
+<div class="text-center py-5 text-muted">
+  <p class="fs-1">&#127916;</p>
+  <p class="fs-5">No jobs yet.</p>
+  <p>Insert a disc and click <strong>Scan Drives</strong> in the sidebar to get started.</p>
+</div>
+{% endif %}
+{% endblock %}

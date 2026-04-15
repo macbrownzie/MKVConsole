@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}{{ folder.folder }} — MKVConsole{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+  <div>
+    <h4 class="mb-0">{{ folder.folder }}</h4>
+    <small class="text-muted">
+      /data/MakeMKV/{{ folder.folder }}
+      &mdash; {{ folder.file_count }} file{{ 's' if folder.file_count != 1 }}
+      &mdash; {{ folder.total_size_human }} total
+    </small>
+  </div>
+  <span class="badge fs-6 phase-badge-ready">Ready to Upload</span>
+</div>
+
+<!-- File list -->
+<div class="card border-secondary mb-3">
+  <div class="card-header fw-semibold d-flex justify-content-between">
+    <span>Files</span>
+    <small class="text-muted">{{ folder.total_size_human }}</small>
+  </div>
+  <div class="card-body p-0">
+    <table class="table table-sm table-borderless mb-0">
+      <tbody>
+        {% for file in folder.files %}
+        <tr>
+          <td class="ps-3 text-truncate font-monospace" style="max-width:360px; font-size:.85rem;"
+              title="{{ file.name }}">{{ file.name }}</td>
+          <td class="text-end pe-3 text-muted" style="white-space:nowrap;">
+            <small>{{ file.size_human }}</small>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- Start upload button -->
+<div class="d-flex gap-2 align-items-center">
+  <button id="btn-start-upload" class="btn btn-warning"
+          onclick="startFolderUpload('{{ folder.folder | replace("'", "\\'") }}')">
+    &#9650; Start Upload
+  </button>
+  <small class="text-muted">
+    Files will be uploaded to Dropbox in two passes, then the rip log will be sent
+    as a transcoder trigger.
+  </small>
+</div>
+<div id="upload-error" class="text-danger small mt-2" style="display:none;"></div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+async function startFolderUpload(folder) {
+  const btn = document.getElementById("btn-start-upload");
+  const err = document.getElementById("upload-error");
+  btn.disabled = true;
+  btn.textContent = "Starting\u2026";
+  err.style.display = "none";
+
+  try {
+    const resp = await fetch("/api/jobs/upload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ movie_folder: folder }),
+    });
+    if (!resp.ok) {
+      const data = await resp.json();
+      err.textContent = data.detail || "Failed to start upload.";
+      err.style.display = "";
+      btn.disabled = false;
+      btn.textContent = "\u2b06 Start Upload";
+      return;
+    }
+    const job = await resp.json();
+    window.location.href = `/jobs/${job.id}`;
+  } catch (e) {
+    err.textContent = e.message;
+    err.style.display = "";
+    btn.disabled = false;
+    btn.textContent = "\u2b06 Start Upload";
+  }
+}
+</script>
+{% endblock %}

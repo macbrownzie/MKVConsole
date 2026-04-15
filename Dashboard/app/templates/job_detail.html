@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% block title %}{{ job.movie_folder or ('disc:' ~ job.disc) }} — MKVConsole{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-start mb-3">
+  <div>
+    <h4 class="mb-0">
+      {{ job.movie_folder if job.movie_folder else ('disc:' ~ job.disc ~ ' → /data/MakeMKV/sr' ~ job.disc) }}
+    </h4>
+    <small class="text-muted">
+      Job {{ job.id }} &middot; {{ job.device }} &middot; Started {{ job.started_at }}
+    </small>
+  </div>
+  <span id="phase-badge" class="badge fs-6 phase-badge-{{ job.phase }}" data-phase="{{ job.phase }}">
+    {{ job.phase | replace('ripping', 'encoding') | replace('_', ' ') | title }}
+  </span>
+</div>
+
+<!-- ===== Overall progress ===== -->
+{% if True %}
+<div class="card border-secondary mb-3">
+  <div class="card-body py-3">
+    <div class="d-flex justify-content-between align-items-baseline mb-2">
+      <span class="fw-semibold">Overall Progress</span>
+      <div class="d-flex gap-3 align-items-baseline">
+        {% set _total_size = job.disc_size_bytes or (job.title_sizes.values() | sum) %}
+        {% if _total_size %}
+        <small id="overall-size-label" class="text-muted font-monospace">— / {{ "%.1f"|format(_total_size / 1073741824) }} GB</small>
+        {% endif %}
+        <small class="text-muted">
+          Elapsed: <span id="elapsed" class="font-monospace">—</span>
+        </small>
+        <span id="overall-pct-label" class="fw-bold fs-6">{{ job.overall_pct }}%</span>
+      </div>
+    </div>
+    <div class="progress" style="height:20px;border-radius:.375rem;">
+      <div id="overall-bar"
+           class="progress-bar phase-bar-{{ job.phase }}
+                  {% if job.phase == 'ripping' %}progress-bar-striped progress-bar-animated{% endif %}"
+           role="progressbar"
+           style="width:{{ job.overall_pct }}%;transition:width .5s ease;font-size:.78rem;line-height:20px;">
+        {% if job.overall_pct > 5 %}{{ job.overall_pct }}%{% endif %}
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+
+<!-- ===== File list ===== -->
+<div class="card border-secondary mb-3">
+  <div class="card-header fw-semibold d-flex justify-content-between align-items-center">
+    <span>Files</span>
+    <small class="text-muted">{{ job.titles | length }} file(s)</small>
+  </div>
+  <div class="card-body p-2" id="file-cards">
+    {% for filename, title in job.titles.items() %}
+    {% set key = filename | replace(' ','_') | replace('.','_') | replace('-','_') %}
+    {% set size_bytes = job.title_sizes.get(filename, 0) %}
+    <div class="encode-file-card mb-2 p-2 rounded border" id="fcard-{{ key }}">
+      <div class="d-flex justify-content-between align-items-center mb-1">
+        <span class="small fw-semibold text-truncate" style="max-width:55%;" title="{{ filename }}">
+          {{ filename }}
+        </span>
+        <div class="d-flex align-items-center gap-3">
+          {% if size_bytes %}
+          <small class="text-muted font-monospace">{{ "%.1f"|format(size_bytes / 1073741824) }} GB</small>
+          {% endif %}
+          <small class="text-muted font-monospace" id="elapsed-{{ key }}">—</small>
+          <small id="pct-{{ key }}" class="text-muted fw-semibold" style="min-width:2.8rem;text-align:right;">
+            {% if title.upload_done %}100%
+            {% elif title.upload_pct > 0 %}&#8593; {{ title.upload_pct }}%
+            {% else %}{{ title.rip_pct }}%
+            {% endif %}
+          </small>
+        </div>
+      </div>
+      <div class="progress" style="height:8px;">
+        <div id="bar-rip-{{ key }}"
+             class="progress-bar bg-success"
+             style="width:{{ title.rip_pct }}%;transition:width .3s ease;"></div>
+        <div id="bar-upload-{{ key }}"
+             class="progress-bar bg-warning"
+             style="width:{{ title.upload_pct }}%;transition:width .3s ease;"></div>
+      </div>
+    </div>
+    {% endfor %}
+
+    <div id="no-titles-row"
+         {% if job.titles %}style="display:none;"{% endif %}
+         class="text-muted small py-3 text-center fst-italic">
+      Waiting for encoder output&hellip;
+    </div>
+  </div>
+</div>
+
+<!-- ===== Action buttons ===== -->
+<div class="d-flex gap-2 mb-3 flex-wrap">
+  <a href="/api/jobs/{{ job.id }}/log" class="btn btn-outline-secondary btn-sm" target="_blank">
+    &#128196; View Log
+  </a>
+  {% if job.phase in ('complete', 'error') %}
+  <button class="btn btn-outline-danger btn-sm" onclick="deleteJob('{{ job.id }}')">
+    &#128465; Remove Job
+  </button>
+  {% endif %}
+</div>
+
+{% if job.error %}
+<div class="alert alert-danger py-2">
+  <strong>Error:</strong> {{ job.error }}
+</div>
+{% endif %}
+
+<!-- ===== Progress log ===== -->
+<div class="card border-secondary">
+  <div class="card-header d-flex justify-content-between">
+    <span class="fw-semibold">Progress Log</span>
+    <small class="text-muted">newest first</small>
+  </div>
+  <ul id="log-list" class="list-unstyled mb-0 font-monospace small"
+      style="max-height:280px; overflow-y:auto; padding:.5rem;">
+  </ul>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  window.JOB_ID = "{{ job.id }}";
+  window.JOB_STARTED_AT = "{{ job.started_at }}";
+  window.JOB_DATA = {{ job | tojson }};
+  initJobDetail();
+</script>
+{% endblock %}

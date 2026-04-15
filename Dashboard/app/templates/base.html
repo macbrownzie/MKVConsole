@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}MKVConsole{% endblock %}</title>
+  <link rel="stylesheet" href="/static/bootstrap.min.css">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="d-flex" style="min-height:100vh;">
+
+<!-- Sidebar -->
+<nav id="sidebar" class="d-flex flex-column flex-shrink-0 p-3 bg-body-tertiary border-end"
+     style="width:270px; min-height:100vh;">
+
+  <a href="/jobs" class="d-flex align-items-center mb-3 text-decoration-none">
+    <span class="fs-5 fw-semibold">&#127916; MKVConsole</span>
+  </a>
+  <hr class="mt-0 mb-2">
+
+  <!-- ── Drives panel (live via SSE) ── -->
+  <div class="mb-2">
+    <div class="d-flex justify-content-between align-items-center mb-1">
+      <small class="text-uppercase text-muted fw-semibold">Drives</small>
+      <button class="btn btn-link btn-sm p-0 text-muted lh-1" id="btn-rescan-drives"
+              onclick="requestDriveRescan()" title="Force rescan">&#8635;</button>
+    </div>
+    <div id="drives-panel">
+      <div id="drive-scanning-block" class="text-muted small py-1">
+        <span class="spinner-border spinner-border-sm me-1" role="status"></span>Scanning&hellip;
+      </div>
+    </div>
+  </div>
+  <hr class="mt-0 mb-2">
+
+  <!-- ── Storage bar ── -->
+  <div class="mb-2">
+    <div class="d-flex justify-content-between mb-1">
+      <small class="text-muted">/data free</small>
+      <small id="storage-free-label" class="text-muted">{{ storage.free_human }}</small>
+    </div>
+    <div class="progress mb-1" style="height:6px;">
+      <div id="storage-bar"
+           class="progress-bar {% if storage.pct_used > 85 %}bg-danger{% elif storage.pct_used > 70 %}bg-warning{% else %}bg-info{% endif %}"
+           style="width:{{ storage.pct_used }}%"></div>
+    </div>
+    <small class="text-muted" style="font-size:.7rem;">
+      {{ storage.used_human }} / {{ storage.total_human }} used
+    </small>
+  </div>
+  <hr class="mt-0 mb-2">
+
+  <!-- ── Job list ── -->
+  <div class="d-flex justify-content-between align-items-center mb-1">
+    <small class="text-uppercase text-muted fw-semibold">Jobs</small>
+    <small class="text-muted">{{ jobs|length }}</small>
+  </div>
+
+  <ul id="sidebar-job-list" class="nav nav-pills flex-column gap-1" style="flex:1;">
+    {% for job in jobs %}
+    <li class="nav-item">
+      <a href="/jobs/{{ job.id }}"
+         class="nav-link px-2 py-1 d-flex flex-column gap-1
+                {% if request.url.path == '/jobs/' ~ job.id %}active{% endif %}">
+        <div class="d-flex justify-content-between align-items-center">
+          <span class="text-truncate small" style="max-width:130px;">
+            {{ job.movie_folder if job.movie_folder else ('sr' ~ job.disc ~ ' — encoding') }}
+          </span>
+          <span class="badge rounded-pill phase-badge-{{ job.phase }} ms-1" style="font-size:.65rem;">
+            {{ job.phase | replace('ripping', 'encoding') | replace('_', ' ') | title }}
+          </span>
+        </div>
+        {% if job.phase not in ('awaiting_name',) %}
+        <div class="progress" style="height:3px;">
+          <div class="progress-bar phase-bar-{{ job.phase }}"
+               style="width:{{ job.overall_pct }}%"></div>
+        </div>
+        {% endif %}
+      </a>
+    </li>
+    {% endfor %}
+
+    {% if local_folders %}
+    <li class="nav-item mt-1">
+      <small class="text-uppercase text-muted fw-semibold px-2" style="font-size:.65rem;">
+        Ready to Upload
+      </small>
+    </li>
+    {% for f in local_folders %}
+    <li class="nav-item">
+      <a href="/folders/{{ f.folder | urlencode }}"
+         class="nav-link px-2 py-1 d-flex justify-content-between align-items-center
+                {% if request.url.path == '/folders/' ~ f.folder %}active{% endif %}">
+        <span class="text-truncate small" style="max-width:150px;">{{ f.folder }}</span>
+        <span class="badge rounded-pill phase-badge-ready ms-1" style="font-size:.65rem;">Ready</span>
+      </a>
+    </li>
+    {% endfor %}
+    {% endif %}
+
+    {% if not jobs and not local_folders %}
+    <li class="nav-item">
+      <span class="nav-link text-muted small disabled">No jobs yet</span>
+    </li>
+    {% endif %}
+  </ul>
+
+  <hr class="mt-2 mb-2">
+  <a href="/settings"
+     class="nav-link px-2 py-1 d-flex align-items-center gap-2
+            {% if request.url.path == '/settings' %}active{% endif %}">
+    <span>&#9881;</span>
+    <small>Settings</small>
+  </a>
+</nav>
+
+<!-- Main content -->
+<main class="flex-grow-1 p-4">
+  {% block content %}{% endblock %}
+</main>
+
+<!-- ===== Load Disc / Rip Modal ===== -->
+<div class="modal fade" id="ripModal" tabindex="-1">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="rip-modal-title">Loading Disc&hellip;</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body" id="rip-modal-body"><!-- filled by JS --></div>
+      <div class="modal-footer">
+        <button id="btn-confirm-rip" class="btn btn-success btn-sm"
+                onclick="confirmStartRip()" style="display:none">
+          &#9654; Start Encode
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/static/bootstrap.bundle.min.js"></script>
+<script src="/static/app.js"></script>
+<script>initDriveScan();</script>
+{% block scripts %}{% endblock %}
+</body>
+</html>
