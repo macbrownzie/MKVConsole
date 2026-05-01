@@ -15,4 +15,5 @@ services:
       - /dev/sr1:/dev/sr1
       - /dev/sg2:/dev/sg2
       - /dev/sg4:/dev/sg4
+    init: true
     restart: unless-stopped

@@ -79,7 +79,7 @@ def _read_bdmv_metadata_sync(disc_index: int) -> dict:
             # ── 1. MPLS clip references ──────────────────────────────────
             playlist_dir = bdmv / "PLAYLIST"
             if playlist_dir.exists():
-                for mpls_path in sorted(playlist_dir.glob("*.mpls")):
+                for mpls_path in sorted(playlist_dir.glob("*.mpls"))[:30]:
                     try:
                         data = mpls_path.read_bytes()
                         if data[:4] != b'MPLS':
@@ -312,7 +312,12 @@ class Job:
                 total += 50 + t.upload_pct // 2
             else:
                 total += t.rip_pct // 2
-        return total // len(self.titles)
+        pct = total // len(self.titles)
+        # Cap at 99 until UPLD_ALL_DONE fires — the log upload runs after all
+        # file UPLD_DONEs and would otherwise show 100% while still in progress.
+        if self.phase == "uploading" and pct >= 100:
+            return 99
+        return pct
 
     def apply_event(self, line: str):
         line = line.strip()
@@ -432,12 +437,76 @@ class Job:
 
 
 # ---------------------------------------------------------------------------
+# Per-drive scan state
+# ---------------------------------------------------------------------------
+
+class _DiscScanState:
+    """
+    Per-drive scan state: lock, phase, replay log, and pub/sub for multi-client streaming.
+
+    phase:
+      "idle"     — no scan running, no cached result
+      "scanning" — makemkvcon is running; replay_log accumulates events
+      "ready"    — scan complete; cached_result holds the done event payload
+    """
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.phase: str = "idle"
+        self.cached_result: Optional[dict] = None
+        self.replay_log: list[dict] = []
+        self._subscribers: list[asyncio.Queue] = []
+
+    def broadcast(self, event: dict) -> dict:
+        """Record event in replay log, push to all active subscribers, return event."""
+        idx = len(self.replay_log)
+        self.replay_log.append(event)
+        for q in list(self._subscribers):
+            try:
+                q.put_nowait((idx, event))
+            except asyncio.QueueFull:
+                pass
+        return event
+
+    def subscribe(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=512)
+        self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue):
+        try:
+            self._subscribers.remove(q)
+        except ValueError:
+            pass
+
+    def close_subscribers(self):
+        """Signal all waiting subscribers that the scan ended."""
+        for q in list(self._subscribers):
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+
+    def reset(self):
+        """Clear cached state and wake any waiting subscribers."""
+        self.phase = "idle"
+        self.cached_result = None
+        self.replay_log.clear()
+        self.close_subscribers()
+        self._subscribers.clear()
+
+
+# ---------------------------------------------------------------------------
 # Job Manager
 # ---------------------------------------------------------------------------
 
 class JobManager:
     def __init__(self):
         self.jobs: dict[str, Job] = {}
+        # Per-drive scan state (indexed by disc_index, i.e. 0 for /dev/sr0)
+        self._scanners: dict[int, _DiscScanState] = {
+            i: _DiscScanState() for i in range(len(_WATCHED_DEVICES))
+        }
+        self._job_subscribers: list[asyncio.Queue] = []
 
     def get(self, job_id: str) -> Optional[Job]:
         return self.jobs.get(job_id)
@@ -449,6 +518,67 @@ class JobManager:
         job = self.jobs.pop(job_id, None)
         if job and job._task and not job._task.done():
             job._task.cancel()
+        self.broadcast_jobs()
+
+    def invalidate_scan(self, disc_index: int):
+        """Clear cached scan result for a drive (call when disc is ejected)."""
+        scanner = self._scanners.get(disc_index)
+        if scanner:
+            scanner.reset()
+
+    # ------------------------------------------------------------------
+    # Global job-list pub/sub (drives the live dashboard stream)
+    # ------------------------------------------------------------------
+
+    def subscribe_jobs(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=64)
+        self._job_subscribers.append(q)
+        return q
+
+    def unsubscribe_jobs(self, q: asyncio.Queue):
+        try:
+            self._job_subscribers.remove(q)
+        except ValueError:
+            pass
+
+    def broadcast_jobs(self):
+        """Push the current serialised job list to every dashboard subscriber."""
+        payload = json.dumps([j.to_dict() for j in self.jobs.values()])
+        for q in list(self._job_subscribers):
+            try:
+                q.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
+
+    async def _join_scan(self, disc_index: int):
+        """
+        Async generator — subscribe to an in-progress or completed scan.
+
+        Replays history from replay_log, then yields live events from the
+        subscriber queue until the scan ends (None sentinel).
+        """
+        scanner = self._scanners[disc_index]
+        q = scanner.subscribe()
+        try:
+            # Snapshot the replay count AFTER subscribing so we don't miss events
+            # that arrive between subscribe() and iteration start.
+            replay_count = len(scanner.replay_log)
+            for event in scanner.replay_log[:replay_count]:
+                yield event
+            # Drain queue, skipping events already covered by the replay snapshot
+            while True:
+                try:
+                    item = await asyncio.wait_for(q.get(), timeout=30)
+                    if item is None:
+                        return
+                    idx, event = item
+                    if idx < replay_count:
+                        continue   # already sent via replay
+                    yield event
+                except asyncio.TimeoutError:
+                    pass   # keepalive handled by the SSE layer; just loop
+        finally:
+            scanner.unsubscribe(q)
 
     # ------------------------------------------------------------------
     # Drive scanning
@@ -456,71 +586,63 @@ class JobManager:
 
     async def scan_drives(self) -> list[dict]:
         """
-        Quick drive scan: streams makemkvcon output line-by-line, stops at TCOUNT:
-        (which appears right after the DRV block, before the slow disc-structure scan).
-        Kills the process immediately after.  Runs in ~2-5 seconds even with discs.
-
-        DRV flags1 values: 2 = disc ready, 3 = drive busy/spinning-up, 256 = no drive.
+        Quick drive scan — three layers:
+          1. CDROM_DRIVE_STATUS ioctl  — instant kernel call, no I/O, detects disc presence
+          2. blkid per-device          — reads disc label (2 s timeout; skipped if no disc)
+          3. makemkvcon --noscan       — gets drive model names (no disc scanning)
         """
-        lines: list[str] = []
-        proc = None
+        import fcntl as _fcntl
+        CDROM_DRIVE_STATUS = 0x5326
+        CDS_DISC_OK = 4
+
+        # ── Step 1: disc presence via ioctl (no I/O, instant) ─────────────────
+        disc_info: dict[str, dict] = {}
+        for device in _WATCHED_DEVICES:
+            try:
+                with open(device, "rb") as f:
+                    status = _fcntl.ioctl(f.fileno(), CDROM_DRIVE_STATUS)
+                disc_info[device] = {"has_disc": status == CDS_DISC_OK, "disc_title": ""}
+            except Exception:
+                disc_info[device] = {"has_disc": False, "disc_title": ""}
+
+        # ── Step 2: disc label via blkid, per-device with 2 s timeout ─────────
+        for device in _WATCHED_DEVICES:
+            if not disc_info[device]["has_disc"]:
+                continue
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "blkid", device,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2)
+                for part in stdout.decode(errors="replace").split():
+                    if part.startswith("LABEL="):
+                        disc_info[device]["disc_title"] = part[6:].strip('"')
+                        break
+            except Exception:
+                pass  # label stays blank; disc presence already confirmed by ioctl
+
+        # ── Step 3: drive model names via makemkvcon --noscan ─────────────────
+        drive_names: dict[str, str] = {}
         try:
             proc = await asyncio.create_subprocess_exec(
-                "makemkvcon", "-r", "info", f"dev:{_WATCHED_DEVICES[0]}",
+                "makemkvcon", "-r", "--noscan", "info", "disc:0",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            deadline = asyncio.get_event_loop().time() + 10
-            while True:
-                remaining = deadline - asyncio.get_event_loop().time()
-                if remaining <= 0:
-                    break
-                try:
-                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
-                except asyncio.TimeoutError:
-                    break
-                if not raw:
-                    break
-                line = raw.decode(errors="replace").rstrip()
-                lines.append(line)
-                if line.startswith("TCOUNT:"):
-                    break  # done with enumeration; skip the slow disc scan
-        except (FileNotFoundError, OSError):
-            return []
-        finally:
-            if proc is not None and proc.returncode is None:
-                proc.kill()
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2)
-                except asyncio.TimeoutError:
-                    pass
-
-        # Parse DRV lines, keeping only entries for watched devices
-        drives_by_device: dict[str, dict] = {}
-        for line in lines:
-            if not line.startswith("DRV:"):
-                continue
-            rest = line[4:]
-            parts = rest.split(",", 4)
-            if len(parts) < 5:
-                continue
-            try:
-                flags1 = int(parts[1])
-            except ValueError:
-                continue
-            fields = _parse_quoted_csv(parts[4])
-            if len(fields) < 3:
-                continue
-            drive_name, disc_title, dev = fields[0], fields[1], fields[2]
-            if dev not in _WATCHED_DEVICES:
-                continue
-            # 2=ready, 3=not-yet-ready (spinning up); both mean a disc is present
-            has_disc = flags1 in (2, 3)
-            drives_by_device[dev] = {
-                "drive_name": drive_name,
-                "disc_title": disc_title if flags1 == 2 else "",
-                "has_disc": has_disc,
-            }
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+            for line in stdout.decode(errors="replace").splitlines():
+                if not line.startswith("DRV:"):
+                    continue
+                parts = line[4:].split(",", 4)
+                if len(parts) < 5:
+                    continue
+                fields = _parse_quoted_csv(parts[4])
+                if len(fields) >= 3 and fields[2] in _WATCHED_DEVICES and fields[0]:
+                    drive_names[fields[2]] = fields[0]
+        except Exception:
+            pass
 
         free = await self.storage_free_bytes()
         actively_ripping: set[int] = {
@@ -530,7 +652,7 @@ class JobManager:
         drives = []
         for device in _WATCHED_DEVICES:
             idx = int(device.replace("/dev/sr", ""))
-            info = drives_by_device.get(device, {})
+            info = disc_info.get(device, {})
 
             if idx in actively_ripping:
                 has_disc, disc_title = True, ""
@@ -541,7 +663,7 @@ class JobManager:
             tmdb = await _tmdb_search(disc_title) if (has_disc and disc_title) else []
             drives.append({
                 "index": idx,
-                "drive_name": info.get("drive_name", ""),
+                "drive_name": drive_names.get(device, ""),
                 "disc_title": disc_title,
                 "device": device,
                 "has_disc": has_disc,
@@ -557,243 +679,310 @@ class JobManager:
 
     async def stream_disc_load(self, disc_index: int):
         """
-        Async generator — runs a full makemkvcon info scan on one drive and
-        yields structured progress/title/done dicts in real-time.
+        Async generator — streams disc scan progress/done events to one SSE client.
 
-        Event shapes:
-          {"type": "progress",     "pct": 0-100}
-          {"type": "label",        "label": "..."}
-          {"type": "title",        "title": {id, filename, size_bytes, size_human, duration}}
-          {"type": "title_update", "title": {id, filename, size_bytes, size_human, duration}}
-          {"type": "done",         "disc_title": "...", "tmdb_candidates": [...]}
-
-        Two-phase scan:
-          Phase 1 — MSG:3307 lines arrive quickly (~5-20 s); each emits a "title" event
-                     so the UI can show titles as they are discovered.
-          Phase 2 — TINFO lines fill in duration/size; emitted as "title_update" events.
-          PRGV/PRGC lines drive the progress bar during the slower segment-analysis phase.
+        Three cases handled transparently:
+          ready    — return cached done event immediately (no re-scan)
+          scanning — subscribe to the live broadcast + replay history
+          idle     — acquire lock, run makemkvcon, broadcast + cache results
         """
+        if disc_index not in self._scanners:
+            self._scanners[disc_index] = _DiscScanState()
+        scanner = self._scanners[disc_index]
+
         device = f"/dev/sr{disc_index}"
         if device not in _WATCHED_DEVICES:
             return
 
-        # Refuse to probe a drive that is actively ripping
-        busy = {j.disc for j in self.jobs.values() if j.phase == "ripping"}
-        if disc_index in busy:
-            yield {"type": "error", "message": "Drive is busy — encode in progress"}
+        # ── Case 1: cached result available ─────────────────────────────────
+        if scanner.phase == "ready":
+            yield {"type": "progress", "pct": 100}
+            yield {"type": "label", "label": "Disc loaded."}
+            yield scanner.cached_result
             return
 
-        # Read disc metadata (BDMV): playlist names + MPLS clip references.
-        bdmv = await asyncio.get_event_loop().run_in_executor(
-            None, _read_bdmv_metadata_sync, disc_index
-        )
-        bdmv_names: dict[str, str] = bdmv["names"]
-        bdmv_clips: dict[str, list] = bdmv["clips"]
+        # ── Case 2: scan already running — subscribe to live stream ─────────
+        if scanner.phase == "scanning":
+            async for event in self._join_scan(disc_index):
+                yield event
+            return
 
-        # stdbuf -oL forces line-buffered stdout — without it makemkvcon's output
-        # is block-buffered (8 KB) when captured via subprocess and nothing arrives
-        # until the buffer fills.
-        proc = await asyncio.create_subprocess_exec(
-            "stdbuf", "-oL",
-            "makemkvcon", "-r", "info", f"dev:{device}",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        # ── Case 3: start new scan ───────────────────────────────────────────
+        # Guard against simultaneous idle→scanning race from two requests
+        if scanner.lock.locked():
+            await asyncio.sleep(0.05)
+            async for event in self._join_scan(disc_index):
+                yield event
+            return
 
-        titles: dict[int, dict] = {}
-        streams: dict[int, dict[int, dict]] = {}   # tid → sid → stream fields
-        disc_title = ""
-        last_pct = -1
+        async with scanner.lock:
+            # Re-check phase after lock acquisition
+            if scanner.phase == "ready":
+                yield {"type": "progress", "pct": 100}
+                yield {"type": "label", "label": "Disc loaded."}
+                yield scanner.cached_result
+                return
+            if scanner.phase == "scanning":
+                async for event in self._join_scan(disc_index):
+                    yield event
+                return
 
-        def _make_title(tid: int, fname: str = "") -> dict:
-            return {"id": tid, "filename": fname, "output_filename": "", "bdmv_name": "", "clips": [],
-                    "size_bytes": 0, "size_human": "—", "duration": "",
-                    "chapters": 0, "streams": [], "recommended": False}
+            # Refuse to probe a drive that is actively ripping
+            busy = {j.disc for j in self.jobs.values() if j.phase == "ripping"}
+            if disc_index in busy:
+                yield {"type": "error", "message": "Drive is busy — encode in progress"}
+                return
 
-        def _build_streams(tid: int) -> list:
-            return [
-                {k: v for k, v in s.items() if v}
-                for s in streams.get(tid, {}).values()
-                if s.get("type")
-            ]
+            scanner.phase = "scanning"
+            scanner.replay_log.clear()
 
-        yield {"type": "label", "label": "Discovering titles\u2026"}
-
-        try:
-            async for raw in proc.stdout:
-                line = raw.decode(errors="replace").rstrip()
-
-                # ── Phase 1: fast title discovery ────────────────────────────
-                if line.startswith("MSG:3307,"):
-                    # Format: MSG:3307,0,2,"<fmt>","File X added as title #N","X.mpls","N"
-                    fields = _parse_quoted_csv(line[4:])
-                    if len(fields) >= 7:
-                        try:
-                            tid = int(fields[6])
-                            fname = fields[5]
-                            t = _make_title(tid, fname)
-                            t["bdmv_name"] = bdmv_names.get(fname, "")
-                            t["clips"] = bdmv_clips.get(fname, [])
-                            titles[tid] = t
-                            yield {"type": "title", "title": dict(titles[tid])}
-                        except (ValueError, IndexError):
-                            pass
-
-                elif line.startswith("TCOUNT:"):
-                    try:
-                        count = int(line[7:])
-                    except ValueError:
-                        count = len(titles)
-                    yield {"type": "label", "label": f"Analyzing {count} title(s)\u2026"}
-                    yield {"type": "progress", "pct": 5}
-
-                # ── Phase 2: segment analysis (slow) ────────────────────────
-                elif line.startswith("CINFO:1,"):
-                    parts = line.split(",", 2)
-                    if len(parts) == 3:
-                        disc_title = parts[2].strip().strip('"')
-
-                elif line.startswith("PRGV:"):
-                    parts = line[5:].split(",")
-                    if len(parts) == 3:
-                        try:
-                            cur, _tot, max_ = int(parts[0]), int(parts[1]), int(parts[2])
-                            pct = min(99, int(cur * 100 / max_)) if max_ > 0 else 0
-                            if abs(pct - last_pct) >= 2:
-                                last_pct = pct
-                                yield {"type": "progress", "pct": max(5, pct)}
-                        except ValueError:
-                            pass
-
-                elif line.startswith("PRGC:"):
-                    parts = line[5:].split(",", 2)
-                    if len(parts) >= 3:
-                        label = parts[2].strip().strip('"')
-                        if label:
-                            yield {"type": "label", "label": label}
-
-                elif line.startswith("TINFO:"):
-                    parts = line[6:].split(",", 3)
-                    if len(parts) < 4:
-                        continue
-                    try:
-                        tid = int(parts[0])
-                        attr = int(parts[1])
-                    except ValueError:
-                        continue
-                    val = parts[3].strip().strip('"')
-
-                    if tid not in titles:
-                        titles[tid] = _make_title(tid)
-                    if attr == 8:
-                        try:
-                            titles[tid]["chapters"] = int(val)
-                            yield {"type": "title_update", "title": dict(titles[tid])}
-                        except ValueError:
-                            pass
-                    elif attr == 11:
-                        try:
-                            titles[tid]["size_bytes"] = int(val)
-                            yield {"type": "title_update", "title": dict(titles[tid])}
-                        except ValueError:
-                            pass
-                    elif attr == 9:
-                        titles[tid]["duration"] = val
-                        yield {"type": "title_update", "title": dict(titles[tid])}
-                    elif attr == 10:
-                        titles[tid]["size_bytes"] = _parse_size_string(val)
-                        titles[tid]["size_human"] = val
-                        yield {"type": "title_update", "title": dict(titles[tid])}
-                    elif attr == 27:
-                        titles[tid]["output_filename"] = val
-                        yield {"type": "title_update", "title": dict(titles[tid])}
-
-                elif line.startswith("SINFO:"):
-                    # SINFO:tid,sid,attr,_,"value"
-                    parts = line[6:].split(",", 4)
-                    if len(parts) < 5:
-                        continue
-                    try:
-                        stid = int(parts[0])
-                        ssid = int(parts[1])
-                        sattr = int(parts[2])
-                    except ValueError:
-                        continue
-                    sval = parts[4].strip().strip('"')
-
-                    if stid not in streams:
-                        streams[stid] = {}
-                    if ssid not in streams[stid]:
-                        streams[stid][ssid] = {
-                            "type": "", "codec": "", "resolution": "",
-                            "fps": "", "channels": "", "language": "", "bitrate": "",
-                        }
-                    s = streams[stid][ssid]
-                    changed = False
-
-                    # attr 1  — stream type ("Video" / "Audio" / "Subtitles")
-                    if sattr == 1:
-                        raw_t = sval.lower()
-                        t = ("video"    if "video" in raw_t
-                             else "audio"    if "audio" in raw_t
-                             else "subtitle" if "sub"   in raw_t else "")
-                        if t and s["type"] != t:
-                            s["type"] = t; changed = True
-                    # attr 4  — language full name ("English", "French" …)
-                    elif sattr == 4 and sval and not s["language"]:
-                        s["language"] = sval; changed = True
-                    # attr 6  — subtitle format short ("PGS", "SRT" …)
-                    elif sattr == 6 and sval and s["type"] == "subtitle" and not s["codec"]:
-                        s["codec"] = sval; changed = True
-                    # attr 7  — codec full name (video: "Mpeg4 AVC High@L4.1",
-                    #           audio: "TrueHD Atmos" / "Dolby Digital",
-                    #           subtitle: "HDMV PGS Subtitles")
-                    elif sattr == 7 and sval and not s["codec"]:
-                        s["codec"] = sval; changed = True
-                    # attr 13 — audio bitrate ("640 Kb/s")
-                    elif sattr == 13 and sval and not s["bitrate"] and s["type"] == "audio":
-                        s["bitrate"] = sval; changed = True
-                    # attr 19 — video resolution ("1920x1080")
-                    elif sattr == 19 and sval and not s["resolution"] and s["type"] == "video":
-                        s["resolution"] = sval; changed = True
-                    # attr 21 — video framerate ("23.976 (24000/1001)") — strip fraction
-                    elif sattr == 21 and sval and not s["fps"]:
-                        s["fps"] = sval.split()[0]; changed = True
-                    # attr 40 — audio channel layout ("7.1", "5.1(side)", "2.0")
-                    elif sattr == 40 and sval and not s["channels"]:
-                        s["channels"] = sval.split("(")[0].strip(); changed = True
-
-                    if changed and stid in titles:
-                        titles[stid]["streams"] = _build_streams(stid)
-                        yield {"type": "title_update", "title": dict(titles[stid])}
-
-        except Exception:
-            pass
-        finally:
-            if proc.returncode is None:
-                proc.kill()
+            # Read disc metadata (BDMV): playlist names + MPLS clip references.
+            # Capped at 30 MPLS files and 15 s total — obfuscated discs can have hundreds
+            # of playlists and seeking through all of them causes excessive drive grinding.
             try:
-                await asyncio.wait_for(proc.wait(), timeout=2)
-            except asyncio.TimeoutError:
+                bdmv = await asyncio.wait_for(
+                    asyncio.get_event_loop().run_in_executor(None, _read_bdmv_metadata_sync, disc_index),
+                    timeout=15.0,
+                )
+            except (asyncio.TimeoutError, Exception):
+                bdmv = {"names": {}, "clips": {}}
+            bdmv_names: dict[str, str] = bdmv["names"]
+            bdmv_clips: dict[str, list] = bdmv["clips"]
+
+            proc = await asyncio.create_subprocess_exec(
+                "stdbuf", "-oL",
+                "makemkvcon", "-r", "info", f"dev:{device}",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+
+            titles: dict[int, dict] = {}
+            streams: dict[int, dict[int, dict]] = {}
+            disc_title = ""
+            last_pct = -1
+
+            def _make_title(tid: int, fname: str = "") -> dict:
+                return {"id": tid, "filename": fname, "output_filename": "", "bdmv_name": "", "clips": [],
+                        "size_bytes": 0, "size_human": "—", "duration": "",
+                        "chapters": 0, "streams": [], "recommended": False,
+                        "main_feature": False, "segments": []}
+
+            def _build_streams(tid: int) -> list:
+                return [
+                    {k: v for k, v in s.items() if v}
+                    for s in streams.get(tid, {}).values()
+                    if s.get("type")
+                ]
+
+            yield scanner.broadcast({"type": "label", "label": "Discovering titles\u2026"})
+
+            try:
+                async for raw in proc.stdout:
+                    line = raw.decode(errors="replace").rstrip()
+
+                    if line.startswith("MSG:3307,"):
+                        fields = _parse_quoted_csv(line[4:])
+                        if len(fields) >= 7:
+                            try:
+                                tid = int(fields[6])
+                                fname = fields[5]
+                                t = _make_title(tid, fname)
+                                t["bdmv_name"] = bdmv_names.get(fname, "")
+                                t["clips"] = bdmv_clips.get(fname, [])
+                                titles[tid] = t
+                            except (ValueError, IndexError):
+                                pass
+
+                    elif line.startswith("TCOUNT:"):
+                        try:
+                            count = int(line[7:])
+                        except ValueError:
+                            count = len(titles)
+                        yield scanner.broadcast({"type": "label", "label": f"Analyzing {count} title(s)\u2026"})
+                        yield scanner.broadcast({"type": "progress", "pct": 5})
+
+                    elif line.startswith("CINFO:1,"):
+                        parts = line.split(",", 2)
+                        if len(parts) == 3:
+                            disc_title = parts[2].strip().strip('"')
+
+                    elif line.startswith("PRGV:"):
+                        parts = line[5:].split(",")
+                        if len(parts) == 3:
+                            try:
+                                cur, _tot, max_ = int(parts[0]), int(parts[1]), int(parts[2])
+                                pct = min(99, int(cur * 100 / max_)) if max_ > 0 else 0
+                                if abs(pct - last_pct) >= 2:
+                                    last_pct = pct
+                                    yield scanner.broadcast({"type": "progress", "pct": max(5, pct)})
+                            except ValueError:
+                                pass
+
+                    elif line.startswith("PRGC:"):
+                        parts = line[5:].split(",", 2)
+                        if len(parts) >= 3:
+                            label = parts[2].strip().strip('"')
+                            if label:
+                                yield scanner.broadcast({"type": "label", "label": label})
+
+                    elif line.startswith("TINFO:"):
+                        parts = line[6:].split(",", 3)
+                        if len(parts) < 4:
+                            continue
+                        try:
+                            tid = int(parts[0])
+                            attr = int(parts[1])
+                        except ValueError:
+                            continue
+                        val = parts[3].strip().strip('"')
+
+                        if tid not in titles:
+                            titles[tid] = _make_title(tid)
+                        if attr == 8:
+                            try:
+                                titles[tid]["chapters"] = int(val)
+                            except ValueError:
+                                pass
+                        elif attr == 11:
+                            try:
+                                titles[tid]["size_bytes"] = int(val)
+                            except ValueError:
+                                pass
+                        elif attr == 9:
+                            titles[tid]["duration"] = val
+                        elif attr == 10:
+                            titles[tid]["size_bytes"] = _parse_size_string(val)
+                            titles[tid]["size_human"] = val
+                        elif attr == 27:
+                            titles[tid]["output_filename"] = val
+                        elif attr == 25 and val:
+                            segs = sorted(int(x) for x in val.split(",") if x.strip().isdigit())
+                            titles[tid]["segments"] = segs
+                        elif attr == 46 and val:
+                            if "main feature" in val.lower():
+                                titles[tid]["main_feature"] = True
+
+                    elif line.startswith("SINFO:"):
+                        parts = line[6:].split(",", 4)
+                        if len(parts) < 5:
+                            continue
+                        try:
+                            stid = int(parts[0])
+                            ssid = int(parts[1])
+                            sattr = int(parts[2])
+                        except ValueError:
+                            continue
+                        sval = parts[4].strip().strip('"')
+
+                        if stid not in streams:
+                            streams[stid] = {}
+                        if ssid not in streams[stid]:
+                            streams[stid][ssid] = {
+                                "type": "", "codec": "", "resolution": "",
+                                "fps": "", "channels": "", "language": "", "bitrate": "",
+                            }
+                        s = streams[stid][ssid]
+                        changed = False
+
+                        if sattr == 1:
+                            raw_t = sval.lower()
+                            t = ("video"    if "video" in raw_t
+                                 else "audio"    if "audio" in raw_t
+                                 else "subtitle" if "sub"   in raw_t else "")
+                            if t and s["type"] != t:
+                                s["type"] = t; changed = True
+                        elif sattr == 4 and sval and not s["language"]:
+                            s["language"] = sval; changed = True
+                        elif sattr == 6 and sval and s["type"] == "subtitle" and not s["codec"]:
+                            s["codec"] = sval; changed = True
+                        elif sattr == 7 and sval and not s["codec"]:
+                            s["codec"] = sval; changed = True
+                        elif sattr == 13 and sval and not s["bitrate"] and s["type"] == "audio":
+                            s["bitrate"] = sval; changed = True
+                        elif sattr == 19 and sval and not s["resolution"] and s["type"] == "video":
+                            s["resolution"] = sval; changed = True
+                        elif sattr == 21 and sval and not s["fps"]:
+                            s["fps"] = sval.split()[0]; changed = True
+                        elif sattr == 40 and sval and not s["channels"]:
+                            s["channels"] = sval.split("(")[0].strip(); changed = True
+
+                        if changed and stid in titles:
+                            titles[stid]["streams"] = _build_streams(stid)
+
+            except Exception:
                 pass
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2)
+                except asyncio.TimeoutError:
+                    pass
 
-        # Mark the largest title as recommended (mirrors MakeMKV's default selection)
-        if titles:
-            best = max(titles.values(), key=lambda t: t["size_bytes"])
-            best["recommended"] = True
+            # ── Deduplicate playlist-obfuscation titles ──────────────────────
+            if titles:
+                dur_size_groups: dict[tuple, list] = {}
+                for t in titles.values():
+                    key = (t["duration"], t["size_bytes"])
+                    dur_size_groups.setdefault(key, []).append(t)
 
-        # Prefer the recommended title's output filename as the TMDB query — it has
-        # proper casing (e.g. "Black Adam_t00.mkv" → "Black Adam") vs the raw disc
-        # label which may be "BLACK_ADAM_4K_UHD".
-        tmdb_query = disc_title
-        if titles:
-            best_outfn = max(titles.values(), key=lambda t: t["size_bytes"]).get("output_filename", "")
-            m = re.match(r'^(.+?)_t\d+\.mkv$', best_outfn, re.IGNORECASE)
-            if m:
-                tmdb_query = m.group(1)
-        tmdb = await _tmdb_search(tmdb_query) if tmdb_query else []
-        yield {"type": "done", "disc_title": disc_title, "tmdb_candidates": tmdb,
-               "titles": {tid: dict(t) for tid, t in titles.items()}}
+                keep_ids: set[int] = set()
+                for group in dur_size_groups.values():
+                    best = next((t for t in group if t["main_feature"]), None)
+                    if best is None:
+                        best = min(group, key=lambda t: t["id"])
+                    keep_ids.add(best["id"])
+
+                for tid in [tid for tid in list(titles) if tid not in keep_ids]:
+                    del titles[tid]
+
+                def _to_secs(dur: str) -> int:
+                    try:
+                        parts = [int(p) for p in dur.split(":")]
+                        if len(parts) == 3:
+                            return parts[0] * 3600 + parts[1] * 60 + parts[2]
+                        if len(parts) == 2:
+                            return parts[0] * 60 + parts[1]
+                    except (ValueError, AttributeError):
+                        pass
+                    return 0
+
+                main_features = [t for t in titles.values() if t.get("main_feature")]
+                if main_features:
+                    mf_secs_list = [_to_secs(t["duration"]) for t in main_features
+                                    if t.get("duration") and _to_secs(t["duration"]) >= 3600]
+                    if mf_secs_list:
+                        NEAR_DUP_WINDOW = 300
+                        near_dups = [
+                            tid for tid, t in titles.items()
+                            if not t.get("main_feature")
+                            and _to_secs(t.get("duration", "")) >= 3600
+                            and any(abs(_to_secs(t.get("duration", "")) - mf) <= NEAR_DUP_WINDOW
+                                    for mf in mf_secs_list)
+                        ]
+                        for tid in near_dups:
+                            del titles[tid]
+
+            # Mark the largest title as recommended
+            if titles:
+                best = max(titles.values(), key=lambda t: t["size_bytes"])
+                best["recommended"] = True
+
+            tmdb_query = disc_title
+            if titles:
+                best_outfn = max(titles.values(), key=lambda t: t["size_bytes"]).get("output_filename", "")
+                m = re.match(r'^(.+?)_t\d+\.mkv$', best_outfn, re.IGNORECASE)
+                if m:
+                    tmdb_query = m.group(1)
+            tmdb = await _tmdb_search(tmdb_query) if tmdb_query else []
+
+            done_event = {"type": "done", "disc_title": disc_title, "tmdb_candidates": tmdb,
+                          "titles": {tid: dict(t) for tid, t in titles.items()}}
+
+            scanner.cached_result = done_event
+            scanner.phase = "ready"
+            scanner.close_subscribers()
+            yield scanner.broadcast(done_event)
 
     async def scan_disc_titles(self, disc_index: int) -> list[dict]:
         """
@@ -868,6 +1057,7 @@ class JobManager:
         job._task = asyncio.create_task(
             self._run_rip(job, cmds_with_names), name=f"rip-{job.id}"
         )
+        self.broadcast_jobs()
         return job
 
     async def _run_rip(self, job: Job, cmds_with_names: list[tuple[list[str], str | None]]):
@@ -887,6 +1077,7 @@ class JobManager:
                     evt = f"FILE_START:{filename}"
                     job.apply_event(evt)
                     job.broadcast(evt)
+                    self.broadcast_jobs()
                     _append_progress(job, evt)
 
                 proc = await asyncio.create_subprocess_exec(
@@ -905,6 +1096,7 @@ class JobManager:
                 done_line = f"DONE:{last_returncode}"
                 job.apply_event(done_line)
                 job.broadcast(done_line)
+                self.broadcast_jobs()
                 _append_progress(job, done_line)
 
             # Eject immediately — disc is fully read
@@ -935,6 +1127,7 @@ class JobManager:
             job.phase = "error"
             job.error = str(e)
             job.broadcast(f"ERROR:{e}")
+            self.broadcast_jobs()
         finally:
             monitor_task.cancel()
 
@@ -1015,12 +1208,14 @@ class JobManager:
                             if pct != last_pct:
                                 last_pct = pct
                                 job.broadcast(line)
+                                self.broadcast_jobs()
                                 _append_progress(job, line)
                         except ValueError:
                             pass
                 elif line.startswith(("PRGT:", "PRGC:")):
                     job.apply_event(line)
                     job.broadcast(line)
+                    self.broadcast_jobs()
                     _append_progress(job, line)
                 # (MSG/DRV and other lines are logged but not broadcast)
         finally:
@@ -1045,6 +1240,7 @@ class JobManager:
 
         job.phase = "renaming"
         job.movie_folder = movie_folder
+        self.broadcast_jobs()
 
         # Rename log file to match movie folder
         new_log = str(_progress_dir() / f"{movie_folder}.log")
@@ -1059,11 +1255,13 @@ class JobManager:
             if final_dir.exists():
                 job.phase = "error"
                 job.error = f"Directory already exists: {final_dir}"
+                self.broadcast_jobs()
                 return job.error
             os.rename(job.temp_dir, str(final_dir))
         except OSError as e:
             job.phase = "error"
             job.error = f"Rename failed: {e}"
+            self.broadcast_jobs()
             return str(e)
 
         # Start upload in background
@@ -1107,6 +1305,7 @@ class JobManager:
                 evt = f"UPLD_PRE:{f.name}"
                 job.apply_event(evt)
                 job.broadcast(evt)
+                self.broadcast_jobs()
                 _append_progress(job, evt)
 
             # Two upload passes
@@ -1129,18 +1328,21 @@ class JobManager:
             evt = "UPLD_ALL_DONE:0"
             job.apply_event(evt)
             job.broadcast(evt)
+            self.broadcast_jobs()
             _append_progress(job, evt)
 
         except Exception as e:
             job.phase = "error"
             job.error = str(e)
             job.broadcast(f"ERROR:{e}")
+            self.broadcast_jobs()
 
     async def _upload_file(self, job: Job, src: str, dst_dir: str):
         name = os.path.basename(src)
         evt_start = f"UPLD_START:{name}"
         job.apply_event(evt_start)
         job.broadcast(evt_start)
+        self.broadcast_jobs()
         _append_progress(job, evt_start)
 
         try:
@@ -1157,6 +1359,7 @@ class JobManager:
         evt_done = f"UPLD_DONE:{name}"
         job.apply_event(evt_done)
         job.broadcast(evt_done)
+        self.broadcast_jobs()
         _append_progress(job, evt_done)
 
     async def _tail_upload(self, job: Job, name: str,
@@ -1197,6 +1400,7 @@ class JobManager:
                         evt = f"UPLD_PROG:{name},{pct}"
                         job.apply_event(evt)
                         job.broadcast(evt)
+                        self.broadcast_jobs()
                         _append_progress(job, evt)
 
     async def _upload_file_silent(self, src: str, dst_dir: str):
@@ -1273,6 +1477,7 @@ class JobManager:
         job._task = asyncio.create_task(
             self._run_upload(job, movie_dir), name=f"upload-{job.id}"
         )
+        self.broadcast_jobs()
         return job
 
     async def storage_free_bytes(self) -> int:
@@ -1338,12 +1543,14 @@ class DriveMonitor:
         self._task = asyncio.create_task(self._loop(), name="drive-monitor")
 
     def current(self) -> list[dict]:
-        """Return cached drives with live busy state overlaid from active jobs."""
+        """Return cached drives with live busy/scan state overlaid from active jobs."""
         busy = self._actively_ripping_discs()
         result = []
         for d in self._drives:
             d = dict(d)
             d["busy"] = d["index"] in busy
+            scanner = self._manager._scanners.get(d["index"])
+            d["scan_phase"] = scanner.phase if scanner else "idle"
             result.append(d)
         return result
 
@@ -1391,9 +1598,33 @@ class DriveMonitor:
             yield drive
 
     async def _loop(self):
-        # Single scan on startup to populate the cache; no repeated polling.
-        # Subsequent scans are triggered explicitly by the frontend.
         await self.force_scan()
+        # Poll disc presence every 5 s using only the ioctl (instant kernel query,
+        # never spins the drive).  On any change: invalidate the scan cache and
+        # update has_disc in the cached drive list, then broadcast to all clients.
+        # We do NOT call scan_drives() here — that involves blkid/makemkvcon and
+        # would grind the drives.  A full rescan happens only when the user clicks
+        # Load Disc or the ↻ rescan button.
+        while True:
+            await asyncio.sleep(5)
+            for device in _WATCHED_DEVICES:
+                idx = _WATCHED_DEVICES.index(device)
+                present = _disc_present(device)
+                was_present = self._presence.get(device)
+                if was_present is None:
+                    self._presence[device] = present
+                    continue
+                if present != was_present:
+                    self._presence[device] = present
+                    self._manager.invalidate_scan(idx)
+                    for d in self._drives:
+                        if d.get("index") == idx:
+                            d["has_disc"] = present
+                            if not present:
+                                d["disc_title"] = ""
+                                d["size_human"] = "—"
+                            break
+                    self._broadcast()
 
 
 # ---------------------------------------------------------------------------

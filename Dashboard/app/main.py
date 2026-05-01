@@ -191,6 +191,7 @@ async def api_drive_eject(disc_index: int):
         await _asyncio.wait_for(proc.wait(), timeout=10)
     except Exception:
         pass
+    manager.invalidate_scan(disc_index)
     return JSONResponse(content={"ejected": device})
 
 
@@ -248,6 +249,32 @@ async def api_local_folders():
 @app.get("/api/jobs")
 async def api_jobs():
     return JSONResponse(content=[j.to_dict() for j in manager.all()])
+
+
+@app.get("/api/jobs/stream")
+async def api_jobs_stream(request: Request):
+    """SSE stream of the full job list — pushed whenever any job changes."""
+    async def gen() -> AsyncGenerator[str, None]:
+        # Send current state immediately on connect
+        yield f"data: {json.dumps([j.to_dict() for j in manager.all()])}\n\n"
+        q = manager.subscribe_jobs()
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    payload = await asyncio.wait_for(q.get(), timeout=30.0)
+                    yield f"data: {payload}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            manager.unsubscribe_jobs(q)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/jobs/{job_id}")

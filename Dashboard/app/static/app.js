@@ -69,11 +69,21 @@ function _buildDriveDiv(d) {
           ? d.busy
             ? `<button class="btn btn-secondary btn-sm py-0 px-2" style="font-size:.72rem;" disabled>
                  Drive Busy</button>`
-            : `<button class="btn btn-primary btn-sm py-0 px-2" style="font-size:.72rem;"
-                       data-bs-toggle="modal" data-bs-target="#ripModal"
-                       onclick="openLoadDiscModal(${d.index})">Load Disc</button>
-               <button class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:.72rem;"
-                       onclick="ejectDrive(${d.index}, this)" title="Eject disc">&#9167;</button>`
+            : d.scan_phase === "scanning"
+              ? `<button class="btn btn-warning btn-sm py-0 px-2" style="font-size:.72rem;"
+                         data-bs-toggle="modal" data-bs-target="#ripModal"
+                         onclick="openLoadDiscModal(${d.index})">Scanning&#8230;</button>`
+              : d.scan_phase === "ready"
+                ? `<button class="btn btn-success btn-sm py-0 px-2" style="font-size:.72rem;"
+                           data-bs-toggle="modal" data-bs-target="#ripModal"
+                           onclick="openLoadDiscModal(${d.index})">View Results</button>
+                   <button class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:.72rem;"
+                           onclick="ejectDrive(${d.index}, this)" title="Eject disc">&#9167;</button>`
+                : `<button class="btn btn-primary btn-sm py-0 px-2" style="font-size:.72rem;"
+                           data-bs-toggle="modal" data-bs-target="#ripModal"
+                           onclick="openLoadDiscModal(${d.index})">Load Disc</button>
+                   <button class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:.72rem;"
+                           onclick="ejectDrive(${d.index}, this)" title="Eject disc">&#9167;</button>`
           : `<button class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:.72rem;"
                      onclick="scanSingleDrive(${d.index}, this)">Scan</button>`}
       </div>
@@ -385,21 +395,68 @@ function _handleLoadEvent(msg, discIndex) {
     const titleEl = document.getElementById("rip-modal-title");
     if (titleEl && msg.disc_title) titleEl.textContent = msg.disc_title;
 
-    // Apply recommended state from server: uncheck non-recommended, highlight recommended
+    // Build title rows from final deduplicated title list
     const finalTitles = msg.titles || {};
-    document.querySelectorAll("#load-titles-tbody tr[data-title-id]").forEach(tr => {
-      const tid = parseInt(tr.dataset.titleId, 10);
-      const info = finalTitles[tid];
-      if (!info) return;
-      // All titles checked by default; recommended gets a visual star only
-      if (info.recommended) {
-        tr.style.borderLeft = "3px solid var(--bs-success)";
-        const labelEl = document.getElementById(`label-t${tid}`);
-        if (labelEl) {
-          labelEl.insertAdjacentHTML("afterbegin", "<span class='text-success me-1'>&#11088;</span>");
+    const tbody = document.getElementById("load-titles-tbody");
+    if (tbody) {
+      tbody.innerHTML = "";
+      const sorted = Object.values(finalTitles).sort((a, b) => a.id - b.id);
+      sorted.forEach(t => {
+        _titleData[t.id] = t;
+
+        // Build stream info HTML
+        const videos = (t.streams || []).filter(s => s.type === "video");
+        const audios = (t.streams || []).filter(s => s.type === "audio");
+        const subs   = (t.streams || []).filter(s => s.type === "subtitle");
+        let streamsHtml = "";
+        if (videos[0]) {
+          const v = videos[0];
+          const parts = [_normalizeCodec(v.codec), v.resolution, v.fps ? v.fps + "fps" : ""].filter(Boolean);
+          if (parts.length) streamsHtml += `<div class="text-info-emphasis">${esc(parts.join(" \u00b7 "))}</div>`;
         }
-      }
-    });
+        audios.forEach(a => {
+          const parts = [a.codec, a.channels, a.language, a.bitrate].filter(Boolean);
+          if (parts.length) streamsHtml += `<div>${esc(parts.join(" \u00b7 "))}</div>`;
+        });
+        if (subs.length) {
+          const subList = subs.map(s => [s.language, s.codec].filter(Boolean).join(" ") || "?").join(", ");
+          streamsHtml += `<div class="text-muted">Subs: ${esc(subList)}</div>`;
+        }
+        if (t.clips && t.clips.length) {
+          const clipStr = t.clips.length <= 3
+            ? t.clips.join(" \u00b7 ")
+            : t.clips[0] + ` \u00b7 +${t.clips.length - 1} more`;
+          streamsHtml += `<div class="text-muted opacity-50" style="font-size:.65rem;">&#128190; ${esc(clipStr)}</div>`;
+        }
+
+        const displayName = t.output_filename || t.bdmv_name || t.filename || "Title " + t.id;
+        const starHtml = t.recommended ? "<span class='text-success me-1'>&#11088;</span>" : "";
+        const tr = document.createElement("tr");
+        tr.dataset.titleId = t.id;
+        tr.dataset.sizeBytes = t.size_bytes || 0;
+        if (t.output_filename) tr.dataset.outputFilename = t.output_filename;
+        if (t.recommended) tr.style.borderLeft = "3px solid var(--bs-success)";
+        tr.innerHTML = `
+          <td class="ps-0">
+            <div class="d-flex align-items-start gap-2">
+              <input type="checkbox" class="form-check-input flex-shrink-0 mt-1 title-check"
+                     id="chk-t${t.id}" checked onchange="updateRipSelection()">
+              <div style="min-width:0;">
+                <div class="d-flex align-items-center gap-1 flex-wrap">
+                  <span id="label-t${t.id}" class="fw-semibold text-truncate" style="max-width:165px;"
+                        title="${esc(displayName)}">${starHtml}${esc(displayName)}</span>
+                  ${t.bdmv_name && t.filename !== t.bdmv_name ? `<span class="text-muted" style="font-size:.68rem;">${esc(t.filename)}</span>` : ""}
+                  ${t.chapters > 0 ? `<span class="badge bg-secondary" style="font-size:.58rem;">${t.chapters} ch</span>` : ""}
+                </div>
+                <div id="streams-t${t.id}" class="text-muted" style="font-size:.7rem;line-height:1.35;">${streamsHtml}</div>
+              </div>
+            </div>
+          </td>
+          <td id="dur-t${t.id}" class="text-muted text-nowrap align-top ps-2">${esc(t.duration || "")}</td>
+          <td id="sz-t${t.id}" class="text-end text-nowrap align-top pe-0">${esc(t.size_human || "\u2014")}</td>`;
+        tbody.appendChild(tr);
+      });
+    }
 
     // Initialise _pendingRip — updateRipSelection() will fill in the sizes/ids
     _pendingRip = {
@@ -1063,4 +1120,86 @@ function humanBytes(n) {
 function esc(s) {
   return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
                   .replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+}
+
+// ---------------------------------------------------------------------------
+// Live job list — main dashboard
+// ---------------------------------------------------------------------------
+
+let _jobsSource = null;
+
+function initDashboard() {
+  if (_jobsSource) { _jobsSource.close(); _jobsSource = null; }
+  _jobsSource = new EventSource("/api/jobs/stream");
+  _jobsSource.onmessage = (ev) => {
+    try { _applyJobList(JSON.parse(ev.data)); } catch (_) {}
+  };
+  _jobsSource.onerror = () => {
+    // Reconnect is handled by the browser automatically for EventSource
+  };
+}
+
+function _applyJobList(jobs) {
+  const container = document.getElementById("jobs-grid");
+  const emptyMsg  = document.getElementById("jobs-empty");
+  if (!container) return;
+
+  const existing = new Set(Array.from(container.querySelectorAll("[data-job-id]"))
+                                 .map(el => el.dataset.jobId));
+  const incoming = new Set(jobs.map(j => j.id));
+
+  // Remove cards for jobs that no longer exist
+  existing.forEach(id => {
+    if (!incoming.has(id)) {
+      const el = container.querySelector(`[data-job-id="${id}"]`);
+      if (el) el.remove();
+    }
+  });
+
+  // Add or update cards
+  jobs.forEach(job => {
+    const card = _buildJobCard(job);
+    const old  = container.querySelector(`[data-job-id="${job.id}"]`);
+    if (old) old.replaceWith(card);
+    else     container.appendChild(card);
+  });
+
+  if (emptyMsg) emptyMsg.style.display = jobs.length ? "none" : "";
+}
+
+function _buildJobCard(job) {
+  const wrapper = document.createElement("div");
+  wrapper.className = "col-12 col-md-6 col-xl-4";
+  wrapper.dataset.jobId = job.id;
+
+  const phase     = job.phase.replace("ripping", "encoding").replace(/_/g, " ");
+  const title     = job.movie_folder || `disc:${job.disc} (encoding)`;
+  const phaseCls  = `phase-badge-${job.phase}`;
+  const barCls    = `phase-bar-${job.phase}`;
+  const pct       = job.overall_pct || 0;
+  const errorHtml = job.error
+    ? `<div class="text-danger small mt-1 text-truncate">${esc(job.error)}</div>` : "";
+
+  wrapper.innerHTML = `
+    <a href="/jobs/${esc(job.id)}" class="text-decoration-none">
+      <div class="card h-100 border-secondary">
+        <div class="card-body">
+          <div class="d-flex justify-content-between align-items-start mb-2">
+            <h6 class="card-title mb-0 text-truncate" style="max-width:180px;"
+                title="${esc(title)}">${esc(title)}</h6>
+            <span class="badge ${phaseCls}">${esc(_capitalise(phase))}</span>
+          </div>
+          <div class="progress mb-1" style="height:8px;">
+            <div class="progress-bar ${barCls}" style="width:${pct}%"></div>
+          </div>
+          <small class="text-muted">${pct}%</small>
+          ${errorHtml}
+        </div>
+      </div>
+    </a>`;
+  return wrapper;
+}
+
+function _capitalise(s) {
+  return s.replace(/\b\w/g, c => c.toUpperCase());
 }
